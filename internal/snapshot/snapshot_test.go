@@ -2740,9 +2740,11 @@ type fakeEngine struct {
 	gcs    int
 	gcGate chan struct{}
 	// finishGate, when set, blocks every build's Finish until the gate is
-	// closed; Close closes it and then waits for finishDone, the way a real
+	// closed, or with finishGateCtx until its context is cancelled, which
+	// fails it; Close closes it and then waits for finishDone, the way a real
 	// Close lets a finish already under way complete before it returns.
 	finishGate     chan struct{}
+	finishGateCtx  bool
 	finishDone     chan struct{}
 	finishGateOnce sync.Once
 	finishDoneOnce sync.Once
@@ -2967,10 +2969,18 @@ func (b *fakeBuild) Ingest(_ context.Context, i int) error {
 	return b.engine.ingestErr
 }
 
-func (b *fakeBuild) Finish(context.Context) (*ocicfs.Image, error) {
+func (b *fakeBuild) Finish(ctx context.Context) (*ocicfs.Image, error) {
 	b.engine.record(b.name + ".finish")
 	if b.engine.finishGate != nil {
-		<-b.engine.finishGate
+		var cancelled <-chan struct{}
+		if b.engine.finishGateCtx {
+			cancelled = ctx.Done()
+		}
+		select {
+		case <-b.engine.finishGate:
+		case <-cancelled:
+			return nil, ctx.Err()
+		}
 	}
 	if b.engine.finishErr != nil {
 		return nil, b.engine.finishErr
