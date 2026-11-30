@@ -305,6 +305,11 @@ Do not rely on Docker displaying those errors. A manual `ocicfs gc` can
 report the store busy from the first applied layer until a build finishes
 or its abandoned snapshots are removed. Retry after that work ends.
 
+In admit-any mode, an image the runtime has but whose store binding is
+gone, as after a store repair, is rebuilt from containerd's content when
+a container of that image is next created or started; until then store
+collection reclaims nothing. `docker pull` does not restore it.
+
 ## Image-reference stamping and admission
 
 Fresh pull admission uses `containerd.io/snapshot/cri.image-ref`:

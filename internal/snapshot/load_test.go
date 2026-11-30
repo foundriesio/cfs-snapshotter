@@ -11,6 +11,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/containerd/containerd/v2/core/snapshots"
@@ -1204,5 +1205,235 @@ func TestPreparePromotionAdoptionReleasesOnPublishFailure(t *testing.T) {
 	assertUnpromoted(t, sn, d)
 	if len(engine.builds) != 1 {
 		t.Fatalf("builds = %+v, want the derived pull's alone", engine.builds)
+	}
+}
+
+// loadedLeaf loads a two-layer image the store does not hold and returns its
+// root, the committed name of its last record, a chain member holding the
+// image, and that record's holder. The load's own build is builds[0].
+func loadedLeaf(t *testing.T, sn *snapshotter) (root digest.Digest, leaf, holder string) {
+	t.Helper()
+	x, y := digest.FromString("layer-x"), digest.FromString("layer-y")
+	root, chains := loadImage(t, sn, "registry.example/a:v1", x, y)
+	parent := loadStep(t, sn, 0, "", chains[0], x)
+	return root, loadStep(t, sn, 1, parent, chains[1], y), buildHolder("moby", loadKey(1, chains[1]))
+}
+
+// containerCalls runs the three calls that compose a container's mounts over
+// leaf: the Prepare and the View of a snapshot on it, and the Mounts of the
+// prepared one.
+func containerCalls(ctx context.Context, sn *snapshotter, leaf string) error {
+	if _, err := sn.Prepare(ctx, "moby/9/container", leaf); err != nil {
+		return fmt.Errorf("Prepare: %w", err)
+	}
+	if _, err := sn.View(ctx, "moby/9/view", leaf); err != nil {
+		return fmt.Errorf("View: %w", err)
+	}
+	if _, err := sn.Mounts(ctx, "moby/9/container"); err != nil {
+		return fmt.Errorf("Mounts: %w", err)
+	}
+	return nil
+}
+
+// TestContainerRestoresLostImage covers a chain member whose image the store
+// no longer has, on a staging daemon: each of Prepare, View and Mounts over
+// it rebuilds the image from the runtime's content under the record's root,
+// holder and runtime name, releases nothing and asks for a collection. A
+// second image on the same chain is not built in its place.
+func TestContainerRestoresLostImage(t *testing.T) {
+	ctx := pullNamespace()
+	engine := fakeEngineForImages()
+	sn := newStagingSnapshotter(t, engine)
+	awaitGCs(t, engine, 1)
+	root, leaf, holder := loadedLeaf(t, sn)
+	// A twin sorting before the record's image is what a selection by chain
+	// would build instead.
+	x, y := digest.FromString("layer-x"), digest.FromString("layer-y")
+	for i := 0; ; i++ {
+		if twin, _ := loadImageBy(t, sn, "registry.example/twin:v1", fmt.Sprint("twin", i), x, y); twin < root {
+			break
+		}
+	}
+	recordMounts(engine, &[]mountCall{})
+
+	if err := containerCalls(ctx, sn, leaf); err != nil {
+		t.Fatal(err)
+	}
+	if len(engine.builds) != 4 {
+		t.Fatalf("builds = %+v, want the load's and one per container call", engine.builds)
+	}
+	for _, b := range engine.builds[1:] {
+		if b.ref != "registry.example/a:v1" || b.opts.ResolvedRoot != root || b.opts.Hold != holder ||
+			b.opts.BlobSource != ocicfs.BlobSource(sn.blobs) {
+			t.Fatalf("NewBuild(%q, %+v), want the record's image rooted at %s held under %s from the content store", b.ref, b.opts, root, holder)
+		}
+	}
+	if len(engine.releases) != 0 {
+		t.Fatalf("engine releases = %+v, want none", engine.releases)
+	}
+	awaitGCs(t, engine, 2)
+}
+
+// TestConcurrentContainersRestoreOnce covers container calls that all find
+// the image lost before any rebuild starts: the first rebuilds it while the
+// others wait, and each of those finds the image back and builds nothing.
+func TestConcurrentContainersRestoreOnce(t *testing.T) {
+	const callers = 4
+	ctx := pullNamespace()
+	engine := fakeEngineForImages()
+	sn := newStagingSnapshotter(t, engine)
+	root, leaf, _ := loadedLeaf(t, sn)
+	recordMounts(engine, &[]mountCall{})
+	engine.finishGate = make(chan struct{})
+	engine.finishDone = make(chan struct{})
+	// The first Inspect of every caller waits for the others and answers
+	// not found; a later one answers by whether a rebuild has finished.
+	var first atomic.Int32
+	together := make(chan struct{})
+	engine.inspectFunc = func(context.Context, string) (*ocicfs.ImageInfo, error) {
+		if n := first.Add(1); n <= callers {
+			if n == callers {
+				close(together)
+			}
+			<-together
+			return nil, ocicfs.ErrNotFound
+		}
+		select {
+		case <-engine.finishDone:
+			return &ocicfs.ImageInfo{Root: root}, nil
+		default:
+			return nil, ocicfs.ErrNotFound
+		}
+	}
+
+	errs := make(chan error, callers)
+	for i := range callers {
+		go func() {
+			_, err := sn.Prepare(ctx, fmt.Sprintf("moby/9/container-%d", i), leaf)
+			errs <- err
+		}()
+	}
+	awaitCall(t, engine, "build1.finish")
+	close(engine.finishGate)
+	for range callers {
+		if err := <-errs; err != nil {
+			t.Fatalf("Prepare() error = %v", err)
+		}
+	}
+	if calls := engine.callLog(); len(engine.builds) != 2 || !slices.Equal(calls, []string{"build0.finish", "build1.finish"}) {
+		t.Fatalf("builds = %+v, calls = %v, want the load's build and one rebuild", engine.builds, calls)
+	}
+}
+
+// TestContainerLeavesImageAlone covers the container calls that must not
+// rebuild: an intact image, a store whose state cannot be read, a record
+// holding no image, and a daemon that does not stage pulls, which does not
+// even consult the store.
+func TestContainerLeavesImageAlone(t *testing.T) {
+	ctx := pullNamespace()
+	run := func(t *testing.T, sn *snapshotter, engine *fakeEngine, leaf string, inspectErr error, wantInspects bool) {
+		t.Helper()
+		recordMounts(engine, &[]mountCall{})
+		builds, listings, inspects := len(engine.builds), imagesOf(sn).listCount(), 0
+		engine.inspectFunc = func(context.Context, string) (*ocicfs.ImageInfo, error) {
+			inspects++
+			return &ocicfs.ImageInfo{}, inspectErr
+		}
+		if err := containerCalls(ctx, sn, leaf); err != nil {
+			t.Fatal(err)
+		}
+		if len(engine.builds) != builds || imagesOf(sn).listCount() != listings || (inspects > 0) != wantInspects {
+			t.Fatalf("builds = %+v, image listings = %d, inspects = %d, want %d builds, %d listings and inspects: %v",
+				engine.builds, imagesOf(sn).listCount(), inspects, builds, listings, wantInspects)
+		}
+	}
+	t.Run("intact", func(t *testing.T) {
+		engine := fakeEngineForImages()
+		sn := newStagingSnapshotter(t, engine)
+		_, leaf, _ := loadedLeaf(t, sn)
+		run(t, sn, engine, leaf, nil, true)
+	})
+	t.Run("unreadable", func(t *testing.T) {
+		engine := fakeEngineForImages()
+		sn := newStagingSnapshotter(t, engine)
+		_, leaf, _ := loadedLeaf(t, sn)
+		run(t, sn, engine, leaf, errors.New("read image binding: input/output error"), true)
+	})
+	t.Run("no image held", func(t *testing.T) {
+		engine := fakeEngineForImages()
+		sn := newStagingSnapshotter(t, engine)
+		commitChainRecord(t, ctx, sn, "chain", digest.FromString("chain").String())
+		run(t, sn, engine, "chain", ocicfs.ErrNotFound, false)
+	})
+	t.Run("preloaded", func(t *testing.T) {
+		sn, engine, leaf := newBackedSnapshotter(t, notMounted)
+		run(t, sn, engine, leaf, ocicfs.ErrNotFound, false)
+	})
+}
+
+// TestContainerRestoreFailureKeepsHold covers a lost image that cannot be
+// rebuilt: the container calls go on to mount as they would have, and the
+// hold the record owns is not released.
+func TestContainerRestoreFailureKeepsHold(t *testing.T) {
+	y := digest.FromString("layer-y")
+	for name, breakIt := range map[string]func(*snapshotter, *fakeEngine){
+		"image not in containerd": func(sn *snapshotter, _ *fakeEngine) { imagesOf(sn).images = nil },
+		"layer blob missing":      func(sn *snapshotter, _ *fakeEngine) { delete(contentOf(sn).blobs, layerBlob(y)) },
+		"build cannot begin":      func(_ *snapshotter, engine *fakeEngine) { engine.newBuildErr = errors.New("store busy") },
+		"build fails":             func(_ *snapshotter, engine *fakeEngine) { engine.finishHeldErr = errors.New("mkcomposefs failed") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := pullNamespace()
+			engine := fakeEngineForImages()
+			sn := newStagingSnapshotter(t, engine)
+			_, leaf, _ := loadedLeaf(t, sn)
+			recordMounts(engine, &[]mountCall{})
+			breakIt(sn, engine)
+
+			if err := containerCalls(ctx, sn, leaf); err != nil {
+				t.Fatal(err)
+			}
+			if len(engine.releases) != 0 {
+				t.Fatalf("engine releases = %+v, want the record's hold kept", engine.releases)
+			}
+		})
+	}
+}
+
+// TestContainerRestoreCancelledDuringBuild covers a container call cancelled
+// while the rebuild of its lost image is running: the call goes on to mount
+// as it would have and the record's hold is not released, and the next call
+// rebuilds the image.
+func TestContainerRestoreCancelledDuringBuild(t *testing.T) {
+	engine := fakeEngineForImages()
+	sn := newStagingSnapshotter(t, engine)
+	root, leaf, holder := loadedLeaf(t, sn)
+	recordMounts(engine, &[]mountCall{})
+	engine.finishGate = make(chan struct{})
+	engine.finishGateCtx = true
+
+	ctx, cancel := context.WithCancel(pullNamespace())
+	defer cancel()
+	errs := make(chan error, 1)
+	go func() {
+		_, err := sn.Prepare(ctx, "moby/9/container", leaf)
+		errs <- err
+	}()
+	awaitCall(t, engine, "build1.finish")
+	cancel()
+	if err := <-errs; err != nil {
+		t.Fatalf("Prepare() error = %v, want the mounts despite the cancelled rebuild", err)
+	}
+	if want := []holdCall{{ref: root.String(), holder: holder}}; !slices.Equal(engine.holds, want) || len(engine.releases) != 0 {
+		t.Fatalf("holds = %+v, releases = %+v, want the load's hold alone and no release", engine.holds, engine.releases)
+	}
+
+	close(engine.finishGate)
+	if _, err := sn.Mounts(pullNamespace(), "moby/9/container"); err != nil {
+		t.Fatalf("Mounts() error = %v", err)
+	}
+	want := []holdCall{{ref: root.String(), holder: holder}, {ref: root.String(), holder: holder}}
+	if len(engine.builds) != 3 || !slices.Equal(engine.holds, want) || len(engine.releases) != 0 {
+		t.Fatalf("builds = %+v, holds = %+v, releases = %+v, want a second rebuild that finished, holding the image again", engine.builds, engine.holds, engine.releases)
 	}
 }

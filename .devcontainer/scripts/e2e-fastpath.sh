@@ -76,6 +76,8 @@ cold_store_bytes=""
 fresh_ocicfs_root=""
 # tmpfs_ref is the runtime's image of the tmpfs-store leg while it runs.
 tmpfs_ref=""
+# restore_ref is the runtime's image of the restore leg while it runs.
+restore_ref=""
 # The run's progress, for the summary the exit trap prints: the section in
 # progress, each check's section, status (ok or skip) and description, and the
 # message and leg of a failure.
@@ -98,7 +100,7 @@ cleanup() {
 		start_registry || echo "warning: failed to restart the registry" >&2
 	fi
 	local name
-	for name in cfs-e2e-1 cfs-e2e-2 cfs-e2e-recovery cfs-e2e-cold cfs-e2e-delta cfs-e2e-pair cfs-e2e-tmpfs; do
+	for name in cfs-e2e-1 cfs-e2e-2 cfs-e2e-recovery cfs-e2e-cold cfs-e2e-delta cfs-e2e-pair cfs-e2e-tmpfs cfs-e2e-restore; do
 		if docker container inspect "${name}" >/dev/null 2>&1; then
 			docker rm -f "${name}" >/dev/null 2>&1 || echo "warning: failed to remove ${name}" >&2
 		fi
@@ -107,7 +109,7 @@ cleanup() {
 	for ref in "${image_ref}" "${unheld_ref}" "${base_ref}" "${substitution_ref}" \
 		"${cold_ref}" "${share_ref}" "${share_more_ref}" "${partial_ref}" "${delta_ref}" \
 		"${pair_base_ref}" "${pair_derived_ref}" "${load_base_tag}" "${load_derived_tag}" "${load_pulled_ref}" \
-		"${tmpfs_ref}"; do
+		"${tmpfs_ref}" "${restore_ref}"; do
 		if [ -n "${ref}" ] && docker image inspect "${ref}" >/dev/null 2>&1; then
 			docker rmi -f "${ref}" >/dev/null 2>&1 || echo "warning: failed to remove ${ref}" >&2
 		fi
@@ -1452,6 +1454,126 @@ assert_staged_self_heal() {
 	pass "a hold no record owned was released at startup and the image reclaimed"
 }
 
+# fsck_store runs ocicfs fsck with the arguments after the exit status it
+# must end with, and leaves its JSON report in FSCK_REPORT. A repair finding
+# the store busy, as it is while the snapshotter collects it, is retried.
+FSCK_REPORT=""
+fsck_store() {
+	local want="$1" rc _
+	shift
+	for _ in $(seq 1 30); do
+		rc=0
+		FSCK_REPORT="$(ocicfs_cli fsck --format json "$@" 2>"${work}/fsck.err")" || rc=$?
+		if [ "${rc}" -ne 1 ] || ! grep -q "another store operation is in progress" "${work}/fsck.err"; then
+			break
+		fi
+		sleep 1
+	done
+	[ "${rc}" -eq "${want}" ] ||
+		fail "ocicfs fsck $* exited ${rc}, want ${want}: $(cat "${work}/fsck.err") ${FSCK_REPORT}"
+}
+
+# lose_image damages the object of the image's /hello, putting a file of
+# other bytes under both of its names, and repairs the store: the repair
+# deletes the object and removes the image's composefs binding, so the store
+# reports the image as not found while its reference and the snapshotter's
+# hold stay. The repair needs --force because the snapshotter keeps the
+# image's metadata mounted.
+lose_image() {
+	local root="$1" layout="$2" objects object damaged="${ocicfs_root}/cfs-e2e-damaged"
+	objects="$(hello_objects "$(cas_dir)" "${layout}"; hello_objects "$(verity_view_dir)" "${layout}")"
+	[ "$(wc -l <<<"${objects}")" -eq 2 ] || fail "the store does not hold /hello under two names: ${objects}"
+	head -c "$(stat -c%s "${work}/hello")" /dev/zero >"${damaged}" || fail "cannot write the damaged /hello"
+	while IFS= read -r object; do
+		ln -f "${damaged}" "${object}" || fail "cannot replace the /hello object ${object}"
+	done <<<"${objects}"
+	rm -f "${damaged}" || fail "cannot remove ${damaged}"
+	fsck_store 3
+	fsck_store 3 --fix --force
+	jq -e --arg d "${root}" '[.images[] | select(.digest == $d) | .binding_removed] == [true]' \
+		<<<"${FSCK_REPORT}" >/dev/null || fail "the repair did not remove the binding of ${root}: ${FSCK_REPORT}"
+	while IFS= read -r object; do
+		[ ! -e "${object}" ] || fail "the damaged /hello object ${object} survived the repair"
+	done <<<"${objects}"
+	if ocicfs_cli inspect "${root}" >/dev/null 2>&1; then
+		fail "the store still resolves ${root} after the repair removed its binding"
+	fi
+}
+
+# assert_image_restored checks that the snapshotter rebuilt a lost image
+# since the given line of its log: the binding and the /hello object are
+# back, and the store checks out intact.
+assert_image_restored() {
+	local root="$1" layout="$2" offset="$3"
+	tail -n "+$((offset + 1))" "${CFS_LOG}" | grep -q "cfs snapshotter: restored image from containerd's content" ||
+		fail "the snapshotter did not report restoring ${root}"
+	[ "$(image_bindings "${root}")" -eq 1 ] || fail "the restore did not write one composefs binding for ${root}"
+	hello_in_store "${layout}" || fail "the restore did not bring back the /hello object"
+	[ -n "$(hello_objects "$(verity_view_dir)" "${layout}" | sed -n '1p')" ] ||
+		fail "the restore did not bring back the name a container reads /hello under"
+	fsck_store 0
+}
+
+# assert_restore_on_start covers an image a store repair removed while the
+# runtime kept it: the next container created or started from it has the snapshotter
+# rebuild the image from containerd's content first, so the container reads
+# the lost file. The triggers are the start of a container created before the
+# loss, which only asks for its mounts; a new container while the image's
+# metadata is still mounted; and a new container after that mount is gone and
+# the snapshotter was restarted. The runtime's removal then reclaims the
+# image like any other.
+assert_restore_on_start() {
+	local nonce="$1" repo="cfs/e2e-restore" layout="${work}/restore-layout"
+	local root want offset output chainfs
+	want="cfs hello ${nonce}-restore"
+	restore_ref="${REGISTRY}/${repo}:${nonce}"
+	seed_image "${nonce}-restore" "${restore_ref}" 2 "${layout}"
+	root="$(manifest_digest "${layout}")"
+	docker pull "${restore_ref}" >/dev/null || fail "docker pull of the image to restore failed"
+	output="$(docker run --rm --network=none "${restore_ref}")" || fail "docker run before the loss failed"
+	[ "${output}" = "${want}" ] || fail "unexpected container output before the loss: ${output}"
+	docker create --network=none --name cfs-e2e-restore "${restore_ref}" >/dev/null ||
+		fail "create a container before the loss"
+
+	lose_image "${root}" "${layout}"
+	offset="$(wc -l <"${CFS_LOG}")"
+	output="$(docker start -a cfs-e2e-restore)" || fail "start of a container created before the loss failed"
+	[ "${output}" = "${want}" ] || fail "unexpected output of the container created before the loss: ${output}"
+	assert_image_restored "${root}" "${layout}" "${offset}"
+	docker rm cfs-e2e-restore >/dev/null || fail "remove the container created before the loss"
+
+	lose_image "${root}" "${layout}"
+	offset="$(wc -l <"${CFS_LOG}")"
+	output="$(docker run --rm --network=none "${restore_ref}")" || fail "docker run after the loss failed"
+	[ "${output}" = "${want}" ] || fail "unexpected container output after the loss: ${output}"
+	assert_image_restored "${root}" "${layout}" "${offset}"
+
+	lose_image "${root}" "${layout}"
+	chainfs="$(chain_mount)"
+	[ -n "${chainfs}" ] || fail "the image to restore has no shared image mount"
+	umount "${chainfs}" || fail "unmount the shared image mount"
+	CFS_INGEST_WORKERS=1 CFS_ADMIT=any CFS_ROOT="${COLD_CFS_ROOT}" OCICFS_ROOT="${COLD_OCICFS_ROOT}" \
+		CFS_FORCE_RESTART=1 "${SCRIPT_DIR}/run-cfs.sh" >&2 || fail "restart the snapshotter"
+	output="$(docker run --rm --network=none "${restore_ref}")" ||
+		fail "docker run after the loss and a snapshotter restart failed"
+	[ "${output}" = "${want}" ] || fail "unexpected container output after the restart: ${output}"
+	assert_image_restored "${root}" "${layout}" 0
+	[ "$(findmnt -n -o FSTYPE -M "${chainfs}")" = erofs ] || fail "the restored image was not mounted again"
+
+	[ "$(ocicfs_ref_of_digest "${root}")" = "${restore_ref}" ] ||
+		fail "the restored image is not listed under the runtime's name"
+	docker rmi "${restore_ref}" >/dev/null || fail "docker rmi of the restored image failed"
+	restore_ref=""
+	if ocicfs_lists_digest "${root}"; then
+		fail "the ocicfs store still lists the restored image after docker rmi"
+	fi
+	no_image_binding "${root}" || fail "the restored image's binding survived docker rmi"
+	if hello_in_store "${layout}"; then
+		fail "the restored image's objects survived docker rmi"
+	fi
+	pass "a lost image was restored from containerd's content by docker start, docker run, and docker run after a restart"
+}
+
 assert_interrupted_pull_converges() {
 	local nonce="$1" repo="cfs/e2e-cold-partial" layout="${work}/partial-layout"
 	local tag_ref baseline leases offset
@@ -1969,6 +2091,7 @@ cold_phase() {
 	assert_cold_mixed_door "${nonce}"
 	assert_staged_adoption "${nonce}"
 	assert_staged_self_heal "${nonce}"
+	assert_restore_on_start "${nonce}"
 	assert_ingest_workers_converge
 	assert_load_offline any
 

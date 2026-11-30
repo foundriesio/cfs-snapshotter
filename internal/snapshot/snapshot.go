@@ -94,6 +94,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -221,7 +222,9 @@ type snapshotter struct {
 	mountMu sync.Mutex
 	// promoteMu serializes the promotion of recorded chains into chain
 	// members (see promoteStagedRecord): a promotion builds an image, and
-	// two callers reaching one record must publish one image, not two.
+	// two callers reaching one record must publish one image, not two. It
+	// serializes the rebuild of an image the store lost (see restoreImage)
+	// the same way.
 	promoteMu sync.Mutex
 	// builds are the image builds in progress, one per staged pull, each
 	// fed a layer at a time as the differ applies the chain. buildMu guards
@@ -549,9 +552,9 @@ func (s *snapshotter) reclaim() {
 // references it (Hold, Release, and Holds to reconcile them at startup), and
 // reclaiming what nothing pins any more (GC). Building happens in the
 // differ's Apply, a layer at a time as the runtime fetches the chain, and in
-// a container's Prepare for a chain the runtime recorded without ever having
-// it built, whole from the runtime's content store; a Prepare still never
-// reaches for content over the network.
+// a container's Prepare or Mounts for a chain the runtime recorded without
+// ever having it built, or whose image the store lost, whole from the
+// runtime's content store; neither ever reaches for content over the network.
 // Publish and Remove are deliberately excluded — the snapshotter publishes
 // nothing and forgets nobody's reference — so snapshotter code cannot
 // casually reach for them: the one thing that deletes image data is the
@@ -1352,6 +1355,11 @@ type ancestor struct {
 // skipped every layer. The walk reaching it means a container wants exactly
 // that image, so the record is promoted into a chain member first (see
 // promoteStagedRecord) and then ends the walk like any other.
+//
+// A chain member whose image the ocicfs store no longer has is rebuilt from
+// the runtime's content first (see restoreImage). A rebuild that cannot be
+// done is logged and the walk goes on: the image's metadata may still be
+// mounted, and a mount that is not fails with its own error.
 func (s *snapshotter) composeLowers(ctx context.Context, ancestors []ancestor) ([]string, bool, error) {
 	lowers := make([]string, 0, len(ancestors))
 	for _, a := range ancestors {
@@ -1362,6 +1370,10 @@ func (s *snapshotter) composeLowers(ctx context.Context, ancestors []ancestor) (
 			chainID = a.labels[intermediateSnapshotLabel]
 			if chainID == "" {
 				return nil, false, fmt.Errorf("image snapshot %s names no layer chain in its %s label: %w", a.name, intermediateSnapshotLabel, errdefs.ErrFailedPrecondition)
+			}
+			if err := s.restoreImage(ctx, chainID, a.labels[rootDigestLabel], a.labels[holderLabel]); err != nil {
+				log.G(ctx).WithError(err).WithFields(log.Fields{"chain": chainID, "root": a.labels[rootDigestLabel]}).
+					Warn("cfs snapshotter: image is missing from the ocicfs store and cannot be restored from containerd's content")
 			}
 		case a.labels[stagingLabel] != "":
 			var err error
@@ -1492,6 +1504,75 @@ func (s *snapshotter) publishPromotion(ctx context.Context, name, chainID string
 		s.collectSoon()
 		return fmt.Errorf("publish recorded chain %s as a chain member: %w", chainID, err)
 	}
+	return nil
+}
+
+// restoreImage rebuilds the image a chain member holds when the ocicfs store
+// no longer has it: its manifest, its config or its composefs binding is
+// gone, which is how a repair of the store leaves an image it found damaged.
+// Only admit-any mode rebuilds, and only for a record that holds its image
+// as root under holder. The image is built from the manifest with that root
+// among those the runtime's image records name, provided the content store
+// holds every layer, and under the name the runtime knows it by; the hold
+// the record already owns is taken again by the build and never released
+// here. Rebuilds are serialized and recheck the store, so concurrent
+// container starts build once. An intact image, or one whose state cannot be
+// read, is left alone. An error names the image and how to restore it by
+// hand: by the runtime's name once its manifest is found, by root until then.
+func (s *snapshotter) restoreImage(ctx context.Context, chainID, root, holder string) (err error) {
+	if !s.admitAny || root == "" || holder == "" {
+		return nil
+	}
+	if _, err := s.engine.Inspect(ctx, root); !errors.Is(err, ocicfs.ErrNotFound) {
+		return nil
+	}
+	s.promoteMu.Lock()
+	defer s.promoteMu.Unlock()
+	if _, err := s.engine.Inspect(ctx, root); !errors.Is(err, ocicfs.ErrNotFound) {
+		return nil
+	}
+	image := root
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("%w; use ocicfs pull %s, or docker image rm and docker pull", err, image)
+		}
+	}()
+	start := time.Now()
+	manifests, err := s.loadedManifests(ctx)
+	if err != nil {
+		return fmt.Errorf("find image %s in containerd: %w", root, err)
+	}
+	// One manifest only: images with the same layers and different configs
+	// share a chain, and the record holds exactly this one.
+	i := slices.IndexFunc(manifests, func(m loadedManifest) bool { return m.root.String() == root })
+	if i < 0 {
+		return fmt.Errorf("containerd has no image with manifest %s for this host: %w", root, errdefs.ErrNotFound)
+	}
+	ref := loadedImageRef(manifests[i])
+	image = ref
+	m, ok, err := s.buildableManifest(ctx, manifests[i:i+1], chainID)
+	if err != nil {
+		return fmt.Errorf("find the layers of image %q in containerd: %w", ref, err)
+	}
+	if !ok {
+		return fmt.Errorf("containerd's content store does not hold every layer of image %q: %w", ref, errdefs.ErrNotFound)
+	}
+	build, err := s.engine.NewBuild(ctx, ref,
+		ocicfs.WithBlobSource(s.blobs), ocicfs.WithResolvedRoot(m.root), ocicfs.WithHold(holder))
+	if err != nil {
+		return fmt.Errorf("begin building image %q: %w", ref, err)
+	}
+	if _, err := build.Finish(ctx); err != nil {
+		return fmt.Errorf("build image %q: %w", ref, err)
+	}
+	log.G(ctx).WithFields(log.Fields{
+		"chain":   chainID,
+		"image":   ref,
+		"root":    root,
+		"elapsed": time.Since(start).Seconds(),
+	}).Info("cfs snapshotter: restored image from containerd's content")
+	// Collections fail while a held image has no binding.
+	s.collectSoon()
 	return nil
 }
 
