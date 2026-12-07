@@ -165,6 +165,9 @@ Choose the import path:
 | `any` | `docker load` can build a missing image from the imported blobs. |
 | `preloaded` | Import the image into ocicfs first with a trusted digest. |
 
+To avoid keeping a second copy of the layers in preloaded mode, see
+[Load without keeping layer archives](#load-without-keeping-layer-archives-preloaded-mode).
+
 ### 1. Prepare the archive
 
 On a connected machine, save one tagged image per uncompressed archive.
@@ -242,6 +245,59 @@ docker run --rm --network=none registry.example/app:1.0
 Check the application's expected output. A successful load alone is not
 proof that the container can start.
 
+### Load without keeping layer archives (preloaded mode)
+
+`docker load` keeps compressed layers in containerd's content store as
+well as the image in ocicfs; this import avoids keeping that second copy.
+In preloaded mode, use it after step 2 (`ocicfs pull --from-tar`) in place
+of step 3's `docker load`, with the differ still configured as above.
+
+Here, `moby` is Docker's containerd namespace:
+
+```sh
+sudo ctr -n moby images import --local --discard-unpacked-layers \
+  --snapshotter cfs app.tar
+```
+
+If the archive holds a multi-platform image (`ocicfs copy` then writes
+an image index at its root), add your host platform, for example
+`--platform linux/arm64`. Without it, the import fails with
+`content digest sha256:... not found`.
+
+Run the image offline as in step 3 and check its expected output. Use
+these commands to check the registered names and remaining content:
+
+```sh
+sudo ctr -n moby images ls
+sudo ctr -n moby content ls
+```
+
+An archive with an image index at its root registers both the tag and
+`<repo>@<manifest digest>`, but `ctr` prints no `Loaded image:` line.
+Containerd garbage-collects the layers after import, leaving only the
+manifest and config for the image. This usually takes up to 30 seconds.
+
+- Keep the full archive retrievable; it need not stay on the device.
+  If the image's snapshots are removed, `docker run` fails with
+  `content digest sha256:... not found`. Re-import the archive to repair
+  it. Skip step 2 if ocicfs still holds the image.
+- The import still needs free space to hold the layers temporarily.
+- `docker push` fails for this image, and `docker save` cannot produce a
+  complete archive.
+- A later `docker load` of an archive sharing layers brings those layer
+  blobs back. They stay even after repeating this import.
+- When removing an image registered under two names, remove both names.
+- This was tested with containerd 2.2 and 2.3 under Docker 29.
+- An interrupted import leaves a lease that retains partial blobs for
+  24 hours. Rerun the import, then use `sudo ctr -n moby leases ls` to
+  find the lease whose `containerd.io/gc.expire` is 24 hours after the
+  interrupted import started. With no pull or import running, remove it
+  with `sudo ctr -n moby leases rm --sync <id>`. Leave any lease you
+  cannot identify.
+- Importing before step 2 fails with `image unavailable for layer chain`.
+  Remove each image record it left with `sudo ctr -n moby images rm <name>`
+  and start again from step 2.
+
 ### Offline loading notes
 
 - A missing preloaded image is declined during unpack. After sideloading
@@ -256,7 +312,8 @@ proof that the container can start.
 - Building the image can add time to the last layer's unpack. Runtime
   holds keep it alive until its snapshots are removed; an ordinary
   `ocicfs pull` reference survives runtime removal. See retention below.
-- Docker retains imported layer blobs alongside the ocicfs files.
+- `docker load` keeps layer blobs alongside the ocicfs files;
+  [preloaded `ctr` import](#load-without-keeping-layer-archives-preloaded-mode) avoids this.
 - An `ocicfs copy` archive of a multi-platform image loads under two
   names, the tag and `<repo>@<manifest digest>`. Run `docker rmi` on both
   (every `Loaded image:` line) before `ocicfs remove` or `gc` can release
