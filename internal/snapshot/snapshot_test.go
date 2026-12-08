@@ -1224,7 +1224,7 @@ func TestPrepareReadmissionKeepsHold(t *testing.T) {
 	seedChainRecord(t, ctx, sn, leaf.String(), "", image.Root.String())
 	seedChainRecord(t, ctx, sn, leaf.String(), "", image.Root.String())
 
-	held := holdCall{ref: image.Root.String(), holder: recordHolder(leaf.String())}
+	held := holdCall{ref: image.Root.String(), holder: RecordHolder(leaf.String())}
 	if want := []holdCall{held, held}; !slices.Equal(engine.holds, want) {
 		t.Fatalf("engine Hold calls = %+v, want %+v", engine.holds, want)
 	}
@@ -2094,7 +2094,7 @@ func TestPrepareHoldsAdmittedImage(t *testing.T) {
 	}
 
 	seedChainRecord(t, ctx, sn, leaf.String(), base.String(), image.Root.String())
-	want := []holdCall{{ref: image.Root.String(), holder: recordHolder(leaf.String())}}
+	want := []holdCall{{ref: image.Root.String(), holder: RecordHolder(leaf.String())}}
 	if !slices.Equal(engine.holds, want) {
 		t.Fatalf("engine Hold calls = %+v, want %+v", engine.holds, want)
 	}
@@ -3437,7 +3437,7 @@ func TestNewSnapshotterReleasesStrayHolds(t *testing.T) {
 	owned := buildHolder("moby", "moby/1/extract")
 	staged := buildHolder("moby", "moby/2/extract")
 	stray := buildHolder("moby", "moby/9/extract")
-	strayRecord := recordHolder("moby/9/" + chains[0].String())
+	strayRecord := RecordHolder("moby/9/" + chains[0].String())
 	engine.held = map[digest.Digest][]string{
 		image: {"agent", owned, stray},
 		other: {staged, strayRecord},
@@ -3966,7 +3966,7 @@ func TestPreparePromotesRecordedChain(t *testing.T) {
 	if len(engine.builds) != 2 {
 		t.Fatalf("engine NewBuild calls = %+v, want the derived pull's and the promotion's", engine.builds)
 	}
-	holder := recordHolder(d.base)
+	holder := RecordHolder(d.base)
 	build := engine.builds[1]
 	if build.ref != "registry.example/a:v1" || build.opts.ResolvedRoot != rootA || build.opts.Hold != holder ||
 		build.opts.BlobSource != ocicfs.BlobSource(sn.blobs) {
@@ -4120,7 +4120,7 @@ func TestPreparePromotionFailsClosed(t *testing.T) {
 		if _, err := sn.Prepare(ctx, "moby/9/container-init", d.base); err == nil || !strings.Contains(err.Error(), "finish failed") {
 			t.Fatalf("Prepare(container-init) error = %v, want the build failure", err)
 		}
-		holder := recordHolder(d.base)
+		holder := RecordHolder(d.base)
 		if len(engine.builds) != 2 || len(engine.holds) != 1 {
 			t.Fatalf("engine builds = %+v, holds = %+v, want one failed promotion build and no hold for it", engine.builds, engine.holds)
 		}
@@ -4149,7 +4149,7 @@ func TestPreparePromotionFailsClosed(t *testing.T) {
 		if _, err := sn.Prepare(ctx, "moby/9/first-init", d.base); err == nil || !strings.Contains(err.Error(), "hold not synced") {
 			t.Fatalf("Prepare(first-init) error = %v, want the build failure", err)
 		}
-		holder := recordHolder(d.base)
+		holder := RecordHolder(d.base)
 		if want := []holdCall{{ref: rootM1.String(), holder: holder}}; !slices.Equal(engine.releases, want) {
 			t.Fatalf("engine Release calls = %+v, want the failed build's hold released %+v", engine.releases, want)
 		}
@@ -4252,7 +4252,7 @@ func TestPreparePromotionIsSerialized(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat(%s) error = %v", d.base, err)
 	}
-	if info.Labels[rootDigestLabel] != rootM1.String() || info.Labels[holderLabel] != recordHolder(d.base) {
+	if info.Labels[rootDigestLabel] != rootM1.String() || info.Labels[holderLabel] != RecordHolder(d.base) {
 		t.Fatalf("promoted record labels = %v, want the first promotion's root %s under the record's holder", info.Labels, rootM1)
 	}
 	if info.Labels["containerd.io/gc.root"] != "keep" {
@@ -4308,7 +4308,7 @@ func TestPreparePromotionReleasesOnPublishFailure(t *testing.T) {
 	if err := <-done; err == nil || !strings.Contains(err.Error(), "publish failed") {
 		t.Fatalf("Prepare(first-init) error = %v, want the publish failure", err)
 	}
-	holder := recordHolder(d.base)
+	holder := RecordHolder(d.base)
 	if want := []holdCall{{ref: rootM1.String(), holder: holder}}; !slices.Equal(engine.releases, want) {
 		t.Fatalf("engine Release calls = %+v, want the promotion's hold released %+v", engine.releases, want)
 	}

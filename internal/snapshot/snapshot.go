@@ -167,7 +167,7 @@ const (
 	holderLabel               = privateLabelPrefix + "holder"
 )
 
-// recordHolder names the ocicfs hold a single snapshot record takes. Every
+// RecordHolder names the ocicfs hold a single snapshot record takes. Every
 // image the snapshotter hands containerd a record for is held until containerd
 // forgets that record, so an ocicfs remove cannot take content away from
 // underneath a runtime that is counting on it. One name per record, rather than
@@ -179,9 +179,17 @@ const (
 // holder may only carry [a-z0-9._-], and every record containerd names carries
 // a path separator and a digest colon. The record keeps the result in
 // holderLabel, so a release names the hold that record took rather than
-// re-deriving it.
-func recordHolder(name string) string {
+// re-deriving it. It is exported for the registration command, which checks
+// that the record of an image's last layer chain holds an image.
+func RecordHolder(name string) string {
 	return fmt.Sprintf("%s%x", holderPrefix, sha256.Sum256([]byte(name)))
+}
+
+// HeldImage returns the root digest and the holder name of the hold a
+// snapshot record with these labels owns. Both are empty for a record that
+// owns none.
+func HeldImage(labels map[string]string) (root, holder string) {
+	return labels[rootDigestLabel], labels[holderLabel]
 }
 
 // holderPrefix starts every holder name this snapshotter takes, so a holder
@@ -1083,7 +1091,7 @@ func (s *snapshotter) createAndCommitIntermediateVirtualSnapshot(ctx context.Con
 
 	private := map[string]string{chainMemberLabel: "true"}
 	if n := len(info.Layers); info.Layers[n-1].ChainID.String() == name {
-		holder := recordHolder(name)
+		holder := RecordHolder(name)
 		if err := s.engine.Hold(ctx, info.Root.String(), holder); err != nil {
 			return fmt.Errorf("hold image %q: %w", imageRef, err)
 		}
@@ -1426,7 +1434,7 @@ func (s *snapshotter) promoteStagedRecord(ctx context.Context, name string) (str
 		return "", fmt.Errorf("promote recorded chain %s: %w", chainID, err)
 	}
 	start := time.Now()
-	holder := recordHolder(name)
+	holder := RecordHolder(name)
 	candidates, _, err := s.storedChain(ctx, chainID)
 	if err != nil {
 		return "", fmt.Errorf("look up recorded chain %s in the ocicfs store: %w", chainID, err)

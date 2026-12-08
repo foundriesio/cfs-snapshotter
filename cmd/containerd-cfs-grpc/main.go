@@ -48,6 +48,7 @@ var (
 	logLevel          = flag.String("log-level", log.InfoLevel.String(), "logging level [trace, debug, info, warn, error, fatal, panic]")
 	printVersion      = flag.Bool("version", false, "print the version and exit")
 	runChecks         = flag.Bool("check", false, "check the prerequisites and containerd wiring instead of serving, and exit non-zero on a failure; creates the store directories if missing")
+	register          = flag.Bool("register", false, "register the images named as arguments with the runtime from the ocicfs store instead of serving, without a registry or an archive; needs a serving snapshotter in -admit=preloaded mode")
 )
 
 func main() {
@@ -74,6 +75,9 @@ func main() {
 	}
 
 	ctx := log.WithLogger(context.Background(), log.L)
+	if *register {
+		os.Exit(runRegister(ctx, os.Stdout, *ocicfsRoot, *containerdAddress, flag.Args()))
+	}
 	cfg := snapshot.Config{
 		Root:              *rootDir,
 		OcicfsRoot:        *ocicfsRoot,
