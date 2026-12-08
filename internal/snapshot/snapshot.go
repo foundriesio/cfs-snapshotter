@@ -1112,14 +1112,19 @@ func (s *snapshotter) createAndCommitIntermediateVirtualSnapshot(ctx context.Con
 		}
 		return nil
 	})
-	if err != nil && !errdefs.IsAlreadyExists(err) {
-		// The record this hold belongs to was never written, so nothing will
-		// ever release it. An already-existing record is not such a case: the
-		// holder is named after the record, so the hold this call took is the
-		// one that record already stands for.
-		if holder := private[holderLabel]; holder != "" {
+	if holder := private[holderLabel]; err != nil && holder != "" {
+		// No record was written for this hold. It stays only when a record
+		// of this name owns it: the holder is named after the record, so
+		// that record's own hold on the same image is the one this call
+		// took again, whether the record was there before or a concurrent
+		// admission wrote it while this one failed. Any other record, such
+		// as one admitted earlier as a lower part of a larger image, owns
+		// nothing, and removing it would never release the hold.
+		if !s.recordOwnsHold(ctx, name, info.Root.String(), holder) {
 			s.releaseHold(ctx, info.Root.String(), holder)
 		}
+	}
+	if err != nil && !errdefs.IsAlreadyExists(err) {
 		return err
 	}
 	log.G(ctx).WithFields(log.Fields{
@@ -1128,6 +1133,28 @@ func (s *snapshotter) createAndCommitIntermediateVirtualSnapshot(ctx context.Con
 		"parent": parent,
 	}).Info("committed intermediate virtual snapshot")
 	return fmt.Errorf("intermediate virtual snapshot %q: %w", name, errdefs.ErrAlreadyExists)
+}
+
+// recordOwnsHold reports whether the committed record name carries holder's
+// hold on root; a record that does not exist owns nothing. A record that
+// cannot be read is taken to own it: keeping a hold too many costs space
+// until the next start, dropping one too few leaves content the runtime
+// counts on removable.
+func (s *snapshotter) recordOwnsHold(ctx context.Context, name, root, holder string) bool {
+	var labels map[string]string
+	err := s.ms.WithTransaction(ctx, false, func(ctx context.Context) error {
+		_, info, _, err := storage.GetInfo(ctx, name)
+		labels = info.Labels
+		return err
+	})
+	if errdefs.IsNotFound(err) {
+		return false
+	}
+	if err != nil {
+		log.G(ctx).WithError(err).WithField("name", name).Warn("failed to read the record an image hold belongs to")
+		return true
+	}
+	return labels[holderLabel] == holder && labels[rootDigestLabel] == root
 }
 
 // commitRecord commits key as name and records its directory usage;

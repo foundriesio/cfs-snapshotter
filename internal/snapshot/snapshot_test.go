@@ -1233,6 +1233,113 @@ func TestPrepareReadmissionKeepsHold(t *testing.T) {
 	}
 }
 
+// TestPrepareReleasesHoldNoRecordOwns covers a base image admitted after an
+// image built on it: the base's last chain is already recorded as a lower
+// part of the larger image, and that record holds nothing. The hold the
+// second admission takes has no record to release it, so it must not stay.
+func TestPrepareReleasesHoldNoRecordOwns(t *testing.T) {
+	ctx := context.Background()
+	baseChain := digest.FromString("base-chain")
+	leaf := digest.FromString("leaf-chain")
+	derived := testImageInfo("derived", baseChain, leaf)
+	base := testImageInfo("base", baseChain)
+	engine := fakeEngineForImages(derived, base)
+	sn := newSnapshotterForTest(t, engine, notMounted)
+
+	seedChainRecord(t, ctx, sn, baseChain.String(), "", derived.Root.String())
+	seedChainRecord(t, ctx, sn, baseChain.String(), "", base.Root.String())
+
+	stray := holdCall{ref: base.Root.String(), holder: RecordHolder(baseChain.String())}
+	if want := []holdCall{stray}; !slices.Equal(engine.holds, want) {
+		t.Fatalf("engine Hold calls = %+v, want %+v", engine.holds, want)
+	}
+	if want := []holdCall{stray}; !slices.Equal(engine.releases, want) {
+		t.Fatalf("engine Release calls = %+v, want the unowned hold released: %+v", engine.releases, want)
+	}
+}
+
+// TestPrepareReleasesHoldOnAnotherImage covers two images with the same
+// layers and different configs: the chain's record holds the first, so the
+// hold the second admission takes on its own image has no record to release
+// it, while the first image's hold stays.
+func TestPrepareReleasesHoldOnAnotherImage(t *testing.T) {
+	ctx := context.Background()
+	chain := digest.FromString("chain")
+	first := testImageInfo("first", chain)
+	second := testImageInfo("second", chain)
+	engine := fakeEngineForImages(first, second)
+	sn := newSnapshotterForTest(t, engine, notMounted)
+
+	seedChainRecord(t, ctx, sn, chain.String(), "", first.Root.String())
+	seedChainRecord(t, ctx, sn, chain.String(), "", second.Root.String())
+
+	holder := RecordHolder(chain.String())
+	owned := holdCall{ref: first.Root.String(), holder: holder}
+	stray := holdCall{ref: second.Root.String(), holder: holder}
+	if want := []holdCall{owned, stray}; !slices.Equal(engine.holds, want) {
+		t.Fatalf("engine Hold calls = %+v, want %+v", engine.holds, want)
+	}
+	if want := []holdCall{stray}; !slices.Equal(engine.releases, want) {
+		t.Fatalf("engine Release calls = %+v, want only the second image's hold released: %+v", engine.releases, want)
+	}
+}
+
+// TestPrepareFailedRecordWriteAndHold covers an admission whose record
+// fails to land for a reason other than the record existing: the hold it
+// took is released, unless a record of that name owns the same hold, as
+// when another admission of the chain wrote it meanwhile.
+func TestPrepareFailedRecordWriteAndHold(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		recorded bool
+	}{
+		{name: "no record", recorded: false},
+		{name: "record owns the hold", recorded: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			chain := digest.FromString("chain")
+			image := testImageInfo("image", chain)
+			engine := fakeEngineForImages(image)
+			sn := newSnapshotterForTest(t, engine, notMounted)
+			hold := holdCall{ref: image.Root.String(), holder: RecordHolder(chain.String())}
+			wantHolds := []holdCall{hold}
+			if tc.recorded {
+				seedChainRecord(t, ctx, sn, chain.String(), "", image.Root.String())
+				wantHolds = append(wantHolds, hold)
+			}
+
+			// The record's options are applied to read the request and
+			// again inside the write; one that fails once the image is
+			// held is a write failure arriving after the hold.
+			recordErr := errors.New("record failed")
+			failing := func(*snapshots.Info) error {
+				if len(engine.holds) == len(wantHolds) {
+					return recordErr
+				}
+				return nil
+			}
+			labels := snapshots.WithLabels(map[string]string{
+				intermediateSnapshotLabel: chain.String(),
+				imageRefLabel:             image.Root.String(),
+			})
+			if _, err := sn.Prepare(ctx, "extract-again", "", labels, failing); !errors.Is(err, recordErr) {
+				t.Fatalf("Prepare() error = %v, want %v", err, recordErr)
+			}
+			if !slices.Equal(engine.holds, wantHolds) {
+				t.Fatalf("engine Hold calls = %+v, want %+v", engine.holds, wantHolds)
+			}
+			var wantReleases []holdCall
+			if !tc.recorded {
+				wantReleases = []holdCall{hold}
+			}
+			if !slices.Equal(engine.releases, wantReleases) {
+				t.Fatalf("engine Release calls = %+v, want %+v", engine.releases, wantReleases)
+			}
+		})
+	}
+}
+
 // TestRemoveOfStagingLeafReleasesBuildHold covers a finished image whose leaf
 // record never lands: the commit fails, and the hold the build took stays
 // with the staging record, which releases it when the runtime's unwinding
