@@ -744,7 +744,7 @@ func TestApplyAnswersStoredPrefixOfLoadedImage(t *testing.T) {
 	if _, err := sn.Prepare(ctx, "moby/9/container-init", leaf); err != nil {
 		t.Fatalf("Prepare(container-init) error = %v", err)
 	}
-	holder := recordHolder(leaf)
+	holder := RecordHolder(leaf)
 	if len(engine.builds) != 1 {
 		t.Fatalf("builds = %+v, want the promotion's alone", engine.builds)
 	}
@@ -1044,7 +1044,7 @@ func TestPreparePromotionAdoptsLateStoredBase(t *testing.T) {
 		if _, err := sn.Prepare(ctx, "moby/9/container-init", names[1]); err != nil {
 			t.Fatalf("Prepare(container-init) error = %v", err)
 		}
-		holder := recordHolder(names[1])
+		holder := RecordHolder(names[1])
 		if last := engine.holds[len(engine.holds)-1]; last != (holdCall{ref: base.Root.String(), holder: holder}) {
 			t.Fatalf("engine holds = %+v, want the base held under %s last", engine.holds, holder)
 		}
@@ -1118,7 +1118,7 @@ func TestPreparePromotionBuildsLoadOriginBase(t *testing.T) {
 	if _, err := sn.Prepare(ctx, "moby/9/container-init", names[1]); err != nil {
 		t.Fatalf("Prepare(container-init) error = %v", err)
 	}
-	holder := recordHolder(names[1])
+	holder := RecordHolder(names[1])
 	if len(engine.builds) != 2 {
 		t.Fatalf("builds = %+v, want the derived image's and the promotion's", engine.builds)
 	}
@@ -1195,7 +1195,7 @@ func TestPreparePromotionAdoptionReleasesOnPublishFailure(t *testing.T) {
 	if _, err := sn.Prepare(ctx, "moby/9/container-init", d.base); err == nil || !strings.Contains(err.Error(), "publish failed") {
 		t.Fatalf("Prepare(container-init) error = %v, want the publish failure", err)
 	}
-	if want := []holdCall{{ref: base.Root.String(), holder: recordHolder(d.base)}}; !slices.Equal(engine.releases, want) {
+	if want := []holdCall{{ref: base.Root.String(), holder: RecordHolder(d.base)}}; !slices.Equal(engine.releases, want) {
 		t.Fatalf("engine releases = %+v, want %+v", engine.releases, want)
 	}
 	if engine.releaseCtxErrs[0] != nil {
