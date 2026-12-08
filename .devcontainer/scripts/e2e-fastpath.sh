@@ -78,6 +78,8 @@ fresh_ocicfs_root=""
 tmpfs_ref=""
 # restore_ref is the runtime's image of the restore leg while it runs.
 restore_ref=""
+# register_refs are the runtime's images of the register legs while they run.
+register_refs=""
 # The run's progress, for the summary the exit trap prints: the section in
 # progress, each check's section, status (ok or skip) and description, and the
 # message and leg of a failure.
@@ -111,6 +113,11 @@ cleanup() {
 		"${pair_base_ref}" "${pair_derived_ref}" "${load_base_tag}" "${load_derived_tag}" "${load_pulled_ref}" \
 		"${tmpfs_ref}" "${restore_ref}"; do
 		if [ -n "${ref}" ] && docker image inspect "${ref}" >/dev/null 2>&1; then
+			docker rmi -f "${ref}" >/dev/null 2>&1 || echo "warning: failed to remove ${ref}" >&2
+		fi
+	done
+	for ref in ${register_refs}; do
+		if docker image inspect "${ref}" >/dev/null 2>&1; then
 			docker rmi -f "${ref}" >/dev/null 2>&1 || echo "warning: failed to remove ${ref}" >&2
 		fi
 	done
@@ -2031,6 +2038,186 @@ assert_load_offline() {
 	start_registry || fail "cannot restart the registry"
 }
 
+# register_images registers stored images with the runtime through the
+# snapshotter binary's register mode, against the stores of the phase in
+# progress.
+register_images() {
+	"${ROOT_DIR}/bin/containerd-cfs-grpc" -ocicfs-root "${ocicfs_root}" \
+		-containerd-address "${CONTAINERD_SOCKET}" -register "$@"
+}
+
+content_lacks() {
+	! content_has "$1"
+}
+
+# assert_register_tag registers an image the store pulled by a tag that
+# resolves through an index, with the registry stopped. The runtime then
+# knows the image by the index, as after a pull, holds none of its layers,
+# and a later pull of the tag finds nothing to change.
+assert_register_tag() {
+	local nonce="$1" repo="cfs/e2e-register" layout="${work}/register-layout"
+	local tag_ref idx mdigest manifest config leases output digest
+	tag_ref="${REGISTRY}/${repo}:${nonce}"
+	seed_image "${nonce}-register" "${tag_ref}" 3 "${layout}" "" "" 1
+	idx="$(manifest_digest "${layout}")" || fail "cannot read the index digest"
+	mdigest="$(indexed_manifest_digest "${layout}")" || fail "cannot read the platform manifest digest"
+	manifest="$(cat "${layout}/blobs/sha256/${mdigest#sha256:}")"
+	config="$(jq -r '.config.digest' <<<"${manifest}")"
+	ocicfs_cli pull "${tag_ref}" >&2 || fail "ocicfs pull by tag failed"
+	pair_agent_refs="${tag_ref}"
+	leases="$(lease_ids)"
+
+	stop_registry
+	register_refs="${tag_ref}"
+	output="$(register_images "${tag_ref}")" || fail "registering the tag failed"
+	[ "${output}" = "registered ${tag_ref}" ] || fail "unexpected register output: ${output}"
+	[ "$(lease_ids)" = "${leases}" ] || fail "registering the tag left a lease behind"
+	[ "$(docker image inspect --format '{{index .RepoDigests 0}}' "${tag_ref}")" = "${REGISTRY}/${repo}@${idx}" ] ||
+		fail "the runtime does not know the registered tag by its index digest"
+	for digest in "${idx}" "${mdigest}" "${config}"; do
+		content_has "${digest}" || fail "the content store lacks ${digest} of the registered image"
+	done
+	layers_absent "${manifest}" || fail "registering the tag stored a layer"
+	output="$(docker run --rm --network=none "${tag_ref}")" || fail "docker run of the registered tag failed"
+	[ "${output}" = "cfs hello ${nonce}-register" ] || fail "unexpected container output: ${output}"
+	register_images "${tag_ref}" >/dev/null || fail "registering the tag a second time failed"
+	# A restarted snapshotter releases every hold no snapshot record owns,
+	# so the image staying held shows the registration's hold has an owner.
+	CFS_ADMIT=preloaded CFS_ROOT="${WARM_CFS_ROOT}" OCICFS_ROOT="${WARM_OCICFS_ROOT}" \
+		CFS_FORCE_RESTART=1 "${SCRIPT_DIR}/run-cfs.sh" >&2 || fail "restart the snapshotter"
+	! grep -q "releasing a hold no snapshot record owns" "${CFS_LOG}" ||
+		fail "the restarted snapshotter released a hold of the registered image"
+	output="$(docker run --rm --network=none "${tag_ref}")" ||
+		fail "docker run of the registered tag failed after a snapshotter restart"
+	[ "${output}" = "cfs hello ${nonce}-register" ] || fail "unexpected container output: ${output}"
+	assert_ocicfs_remove_declines "${tag_ref}"
+	start_registry || fail "cannot restart the registry"
+
+	docker pull "${tag_ref}" >/dev/null || fail "docker pull of the registered tag failed"
+	[ -z "$(docker image ls -q --filter dangling=true)" ] || fail "the pull after the registration left a dangling image"
+	layers_absent "${manifest}" || fail "the pull after the registration fetched a layer"
+	docker rmi "${tag_ref}" >/dev/null || fail "docker rmi of the registered tag failed"
+	register_refs=""
+	ocicfs_remove_when_released "${tag_ref}"
+	pair_agent_refs=""
+	wait_until "the registered tag's records to go" 60 0.5 no_cfs_snapshots
+	wait_until "the registered tag's content to go" 60 0.5 content_lacks "${mdigest}"
+	pass "a stored tag registered offline by its index, ran, stayed held across a restart, and matched a later pull"
+}
+
+# assert_register_shared registers a base image and an image built on it in
+# one run, named derived first, with the registry stopped. Both run, the
+# base outlives the derived image, and each is held until the runtime
+# forgets it.
+assert_register_shared() {
+	local base_ref derived_ref leases output manifest ref
+	base_ref="$(archive_agent_ref "${load_base_tag}" "${load_base_tar}")"
+	derived_ref="$(archive_agent_ref "${load_derived_tag}" "${load_derived_tar}")"
+	sideload "${load_base_tag}" "${load_base_tar}"
+	sideload "${load_derived_tag}" "${load_derived_tar}"
+	leases="$(lease_ids)"
+	register_refs="${base_ref} ${derived_ref}"
+	output="$(register_images "${derived_ref}" "${base_ref}")" || fail "registering the base and the derived image failed"
+	[ "${output}" = "$(printf 'registered %s\nregistered %s' "${base_ref}" "${derived_ref}")" ] ||
+		fail "the images were not registered base first: ${output}"
+	[ "$(lease_ids)" = "${leases}" ] || fail "the registration left a lease behind"
+	for ref in "${base_ref}" "${derived_ref}"; do
+		manifest="$(docker image inspect --format '{{.Id}}' "${ref}")" || fail "the runtime does not list ${ref}"
+		[ "${manifest}" = "${ref#*@}" ] || fail "the runtime knows ${ref} as ${manifest}"
+		output="$(docker run --rm --network=none "${ref}")" || fail "docker run of ${ref} failed"
+		[ "${output}" = "cfs hello ${load_nonce}" ] || fail "unexpected container output: ${output}"
+	done
+	manifest="$(tar -xOf "${load_derived_tar}" "blobs/sha256/${derived_ref#*@sha256:}")" ||
+		fail "cannot read the archive's manifest"
+	layers_absent "${manifest}" || fail "the registration stored a layer"
+
+	docker rmi "${derived_ref}" >/dev/null || fail "docker rmi of the derived image failed"
+	ocicfs_remove_when_released "${derived_ref}"
+	output="$(docker run --rm --network=none "${base_ref}")" || fail "the base did not outlive the derived image"
+	[ "${output}" = "cfs hello ${load_nonce}" ] || fail "unexpected container output: ${output}"
+	assert_ocicfs_remove_declines "${base_ref}"
+	docker rmi "${base_ref}" >/dev/null || fail "docker rmi of the base failed"
+	register_refs=""
+	ocicfs_remove_when_released "${base_ref}"
+	pair_agent_refs=""
+	wait_until "the registered images' records to go" 60 0.5 no_cfs_snapshots
+	pass "a base and a derived image registered offline in one run shared layers and were held apart"
+}
+
+# assert_register_refusals covers what a registration declines, with the
+# registry stopped: a base named after the image built on it, whose last
+# chain holds no image, and an image the store does not have. Neither
+# leaves anything in the runtime.
+assert_register_refusals() {
+	local base_ref derived_ref leases output
+	base_ref="$(archive_agent_ref "${load_base_tag}" "${load_base_tar}")"
+	derived_ref="$(archive_agent_ref "${load_derived_tag}" "${load_derived_tar}")"
+	sideload "${load_base_tag}" "${load_base_tar}"
+	sideload "${load_derived_tag}" "${load_derived_tar}"
+	register_refs="${base_ref} ${derived_ref}"
+	register_images "${derived_ref}" >/dev/null || fail "registering the derived image failed"
+	leases="$(lease_ids)"
+
+	if output="$(register_images "${base_ref}" 2>&1)"; then
+		fail "a base was registered after the image built on it: ${output}"
+	fi
+	grep -Fq 'register this one first' <<<"${output}" ||
+		fail "the refused base was not told what to do: ${output}"
+	if output="$(register_images "${REGISTRY}/cfs/e2e-register-absent:${load_nonce}" 2>&1)"; then
+		fail "an image the store does not hold was registered: ${output}"
+	fi
+	! docker image inspect "${base_ref}" >/dev/null 2>&1 || fail "the refused base is listed by the runtime"
+	[ "$(lease_ids)" = "${leases}" ] || fail "a refused registration left a lease behind"
+	wait_until "the refused base's content to go" 60 0.5 content_lacks "${base_ref#*@}"
+	output="$(docker run --rm --network=none "${derived_ref}")" || fail "the derived image did not survive the refusals"
+	[ "${output}" = "cfs hello ${load_nonce}" ] || fail "unexpected container output: ${output}"
+
+	docker rmi "${derived_ref}" >/dev/null || fail "docker rmi of the derived image failed"
+	register_refs=""
+	ocicfs_remove_when_released "${derived_ref}"
+	ocicfs_cli remove "${base_ref}" >&2 || fail "cannot remove the unregistered base from the store"
+	pair_agent_refs=""
+	wait_until "the registered image's records to go" 60 0.5 no_cfs_snapshots
+	pass "a base after its derived image and an image not in the store were refused and left nothing"
+}
+
+# assert_register_needs_preloaded registers a stored image while the
+# snapshotter stages every pull. The registration is refused with the mode
+# it needs and leaves no image, lease, snapshot or blob in the runtime.
+assert_register_needs_preloaded() {
+	local nonce="$1" repo="cfs/e2e-register-mode" layout="${work}/register-mode-layout"
+	local ref leases output
+	seed_image "${nonce}-mode" "${REGISTRY}/${repo}:${nonce}" 2 "${layout}"
+	ref="$(pinned_ref "${REGISTRY}/${repo}" "${layout}")" || fail "cannot pin the image ref"
+	ocicfs_cli pull "${ref}" >&2 || fail "ocicfs pull failed"
+	leases="$(lease_ids)"
+
+	if output="$(register_images "${ref}" 2>&1)"; then
+		fail "an image was registered with a snapshotter that stages pulls: ${output}"
+	fi
+	grep -Fq -- '-admit=preloaded' <<<"${output}" ||
+		fail "the refused registration did not name the mode it needs: ${output}"
+	! docker image inspect "${ref}" >/dev/null 2>&1 || fail "the refused image is listed by the runtime"
+	[ "$(lease_ids)" = "${leases}" ] || fail "the refused registration left a lease behind"
+	wait_until "the refused registration's snapshot to go" 60 0.5 no_active_snapshots
+	wait_until "the refused registration's content to go" 60 0.5 content_lacks "${ref#*@}"
+	ocicfs_remove_when_released "${ref}"
+	pass "a registration outside preloaded mode was refused and left nothing"
+}
+
+# assert_register_offline runs the register legs against the stores of the
+# phase in progress.
+assert_register_offline() {
+	local nonce="$1"
+	drain_runtime_images
+	pair_store="${ocicfs_root}"
+	assert_register_tag "${nonce}"
+	stop_registry
+	assert_register_shared
+	assert_register_refusals
+	start_registry || fail "cannot restart the registry"
+}
+
 warm_phase() {
 	local nonce="$1" chainfs
 	section "1. Preloaded mode (-admit=preloaded): images enter the store with ocicfs pull"
@@ -2057,6 +2244,7 @@ warm_phase() {
 	assert_base_after_derived "${nonce}" preloaded 1
 	assert_base_after_derived "${nonce}" preloaded 0
 	assert_load_offline preloaded
+	assert_register_offline "${nonce}"
 }
 
 cold_phase() {
@@ -2094,6 +2282,7 @@ cold_phase() {
 	assert_restore_on_start "${nonce}"
 	assert_ingest_workers_converge
 	assert_load_offline any
+	assert_register_needs_preloaded "${nonce}"
 
 	drain_runtime_images
 	CFS_ADMIT=any CFS_ROOT="${WARM_CFS_ROOT}" OCICFS_ROOT="${WARM_OCICFS_ROOT}" \
