@@ -165,8 +165,9 @@ Choose the import path:
 | `any` | `docker load` can build a missing image from the imported blobs. |
 | `preloaded` | Import the image into ocicfs first with a trusted digest. |
 
-To avoid keeping a second copy of the layers in preloaded mode, see
-[Load without keeping layer archives](#load-without-keeping-layer-archives-preloaded-mode).
+In preloaded mode, `docker load` keeps a second copy of the layers. To
+avoid it, [register the image from the store](#register-without-the-archive-preloaded-mode)
+instead of loading it.
 
 ### 1. Prepare the archive
 
@@ -245,6 +246,48 @@ docker run --rm --network=none registry.example/app:1.0
 Check the application's expected output. A successful load alone is not
 proof that the container can start.
 
+### Register without the archive (preloaded mode)
+
+In preloaded mode, use this after step 2 (`ocicfs pull --from-tar`) in
+place of step 3's `docker load`. It makes Docker know an image that is
+already in ocicfs, without the archive, a registry or the differ:
+
+```sh
+sudo containerd-cfs-grpc -register "registry.example/app@$digest"
+```
+
+Name the image as ocicfs lists it (`ocicfs ls`), which after
+`--from-tar` is `<repo>@<digest>`. A tag works only if ocicfs recorded
+it, as after `ocicfs pull` of the tag from a registry. Several images
+can be named at once. The command prints `registered <name>` for each,
+and Docker then knows the image by that name:
+
+```sh
+docker run --rm --network=none "registry.example/app@$digest"
+```
+
+Check the application's expected output. Only the image's manifest and
+config, and its index if it has one, are stored in containerd; no layer
+is read or copied.
+
+- The snapshotter must be running with `-admit=preloaded`.
+- Pass `-ocicfs-root` and `-containerd-address` if the service sets them.
+  Flags go before the image names; one that comes after is refused.
+- Images are registered for Docker (containerd namespace `moby`), and
+  for the host's platform only.
+- A base image must be registered before, or together with, the images
+  built on it. Otherwise the base is refused with `register this one
+  first`: remove the derived image from Docker, then register both.
+- An image Docker already has under that name is left as it is. A name
+  Docker has for a different image is refused: after a tag moves, remove
+  the old image from Docker first.
+- A run stops at the first image it cannot register; the images before
+  it stay registered.
+- `docker push` fails for this image, and `docker save` cannot produce a
+  complete archive.
+- Releases up to v0.6.0 do not have `-register`; use the `ctr` import
+  below.
+
 ### Load without keeping layer archives (preloaded mode)
 
 `docker load` keeps compressed layers in containerd's content store as
@@ -313,7 +356,8 @@ manifest and config for the image. This usually takes up to 30 seconds.
   holds keep it alive until its snapshots are removed; an ordinary
   `ocicfs pull` reference survives runtime removal. See retention below.
 - `docker load` keeps layer blobs alongside the ocicfs files;
-  [preloaded `ctr` import](#load-without-keeping-layer-archives-preloaded-mode) avoids this.
+  [registering from the store](#register-without-the-archive-preloaded-mode)
+  avoids this.
 - An `ocicfs copy` archive of a multi-platform image loads under two
   names, the tag and `<repo>@<manifest digest>`. Run `docker rmi` on both
   (every `Loaded image:` line) before `ocicfs remove` or `gc` can release
@@ -418,6 +462,7 @@ snapshot state and a deliberately populated store.
 | `-ingest-workers` | `0` (selects 2) | Concurrent layer scans across builds in this daemon; negative values are invalid. |
 | `-log-level` | `info` | `trace`, `debug`, `info`, `warn`, `error`, `fatal`, `panic`. |
 | `-version` | false | Print version and revision, then exit. |
+| `-register` | false | Register the images named as arguments with the runtime from the ocicfs store, then exit; see [register without the archive](#register-without-the-archive-preloaded-mode). |
 | `-check` | false | Report tool/store prerequisites and containerd registration, then exit; see [check limits](../INSTALL.md#check-the-installation). |
 
 Run `containerd-cfs-grpc -help` for help. The
