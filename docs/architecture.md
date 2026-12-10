@@ -64,7 +64,15 @@ On that request the snapshotter does three things:
 
 1. Mounts the image's EROFS metadata read-only on a loop device, once per
    image chain, shared by all containers of that image.
-2. Creates an empty upper and work directory for this container.
+2. Creates an empty upper and work directory for this container. On an
+   SELinux host the upper directory, which becomes the root of the
+   container's filesystem, gets the policy's label for writable container
+   content, the `file` entry of `lxc_contexts`. ocicfs mounts the image's
+   metadata with the same label, so a confined container can use the files
+   it creates at its root as it can those of its image. The label is set
+   when the directory is created: a container created by an earlier
+   version, or while SELinux was disabled, keeps its old label until it is
+   recreated.
 3. Returns a single overlay mount specification to containerd.
 
 containerd performs the mount. The result is one OverlayFS mount per
