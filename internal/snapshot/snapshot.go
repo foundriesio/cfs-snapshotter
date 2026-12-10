@@ -110,8 +110,11 @@ import (
 	"github.com/foundriesio/ocicfs/pkg/ocicfs"
 	"github.com/moby/sys/mountinfo"
 	"github.com/opencontainers/go-digest"
+	"golang.org/x/sys/unix"
 
 	"github.com/containerd/continuity/fs"
+
+	"github.com/foundriesio/cfs-snapshotter/internal/selinux"
 )
 
 // intermediateSnapshotLabel marks a Prepare call as the unpack handshake: its
@@ -226,6 +229,12 @@ type snapshotter struct {
 	// verityRequired reports whether the ocicfs store runs with fs-verity;
 	// a snapshot's overlay requires it on the store's objects only then.
 	verityRequired bool
+	// upperLabel is the SELinux label an active snapshot's upper directory
+	// gets (see labelUpper), or "" to leave it with the label it inherits.
+	upperLabel string
+	// setFileLabel sets a file's SELinux label; it is selinux.SetFileLabel
+	// in production and is replaced in tests.
+	setFileLabel func(path, label string) error
 	// mountMu serializes shared chain mount creation and teardown.
 	mountMu sync.Mutex
 	// promoteMu serializes the promotion of recorded chains into chain
@@ -345,10 +354,23 @@ func NewSnapshotter(ctx context.Context, cfg Config) (Snapshotter, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrPrerequisites, err)
 	}
-	return newSnapshotter(ctx, cfg, engine)
+	return newSnapshotter(ctx, cfg, engine, upperLabel(ctx))
 }
 
-func newSnapshotter(ctx context.Context, cfg Config, engine engineAPI) (*snapshotter, error) {
+// upperLabel returns the SELinux label for the upper directories of active
+// snapshots: the file entry of lxc_contexts, the label for writable container
+// content. It returns "" when SELinux is disabled, or, with a warning, when
+// the configured policy defines no such label.
+func upperLabel(ctx context.Context) string {
+	label, err := selinux.ContainerLabel(selinux.File)
+	if err != nil {
+		log.G(ctx).WithError(err).Warn("cfs snapshotter: no SELinux label for container content; snapshot upper directories keep the label of the snapshotter's root")
+		return ""
+	}
+	return label
+}
+
+func newSnapshotter(ctx context.Context, cfg Config, engine engineAPI, upperLabel string) (*snapshotter, error) {
 	root := cfg.Root
 	objectsDir, err := engine.ObjectsDir()
 	if err != nil {
@@ -385,6 +407,8 @@ func newSnapshotter(ctx context.Context, cfg Config, engine engineAPI) (*snapsho
 		updateInfo:     storage.UpdateInfo,
 		admitAny:       cfg.AdmitAny,
 		verityRequired: verityRequired,
+		upperLabel:     upperLabel,
+		setFileLabel:   selinux.SetFileLabel,
 		builds:         make(map[buildKey]*openBuild),
 		finishing:      make(map[string]*openBuild),
 		kick:           make(chan struct{}, 1),
@@ -1231,7 +1255,10 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 			return fmt.Errorf("failed to create snapshot: %w", terr)
 		}
 		path = s.getSnapshotDir(sn.ID)
-		return provisionOverlayDirs(path, kind)
+		if err := provisionOverlayDirs(path, kind); err != nil {
+			return err
+		}
+		return s.labelUpper(path, kind)
 	})
 	if err != nil {
 		// The rollback discards the record; the directory, if it was
@@ -1278,6 +1305,34 @@ func provisionOverlayDirs(dir string, kind snapshots.Kind) error {
 		}
 	}
 	return nil
+}
+
+// labelUpper gives the upper directory of an active snapshot in dir the
+// SELinux label for writable container content, s.upperLabel.
+//
+// The upper directory is the root of the snapshot's overlay, and engines such
+// as Docker with the containerd image store give that overlay no label of its
+// own. Without this, the root, and every file a container creates directly in
+// it, would carry the label of the snapshotter's root, which confined
+// containers are not allowed to execute or, depending on the policy, write.
+// Files in the image's directories already get the label of the image's
+// metadata, which ocicfs mounts with the same label.
+//
+// A filesystem without per-file SELinux labels, such as one mounted with
+// context=, refuses the label with EOPNOTSUPP: its mount option labels the
+// upper directory instead, so that refusal is not an error. Any other refusal,
+// such as a type the loaded policy lacks or a domain that may not relabel, is
+// a misconfiguration: it fails the snapshot with an error that names the
+// label, rather than give confined containers a root they can only partly use.
+func (s *snapshotter) labelUpper(dir string, kind snapshots.Kind) error {
+	if s.upperLabel == "" || kind != snapshots.KindActive {
+		return nil
+	}
+	err := s.setFileLabel(filepath.Join(dir, "upper"), s.upperLabel)
+	if err == nil || errors.Is(err, unix.EOPNOTSUPP) {
+		return nil
+	}
+	return fmt.Errorf("failed to set SELinux label %s: %w", s.upperLabel, err)
 }
 
 // getSnapshotDir returns the directory backing the snapshot with the given id.

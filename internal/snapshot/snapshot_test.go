@@ -160,7 +160,7 @@ func TestNewSnapshotterRejectsMountOptionSeparators(t *testing.T) {
 		})
 		t.Run("objects "+sep, func(t *testing.T) {
 			engine := &fakeEngine{objectsDir: t.TempDir() + sep + "objects"}
-			if _, err := newSnapshotter(ctx, Config{Root: t.TempDir()}, engine); !errdefs.IsInvalidArgument(err) {
+			if _, err := newSnapshotter(ctx, Config{Root: t.TempDir()}, engine, ""); !errdefs.IsInvalidArgument(err) {
 				t.Fatalf("newSnapshotter() objects error = %v, want invalid argument", err)
 			}
 		})
@@ -168,7 +168,7 @@ func TestNewSnapshotterRejectsMountOptionSeparators(t *testing.T) {
 }
 
 func TestIsMountedTreatsMissingPathAsNotMounted(t *testing.T) {
-	sn, err := newSnapshotter(context.Background(), Config{Root: t.TempDir()}, &fakeEngine{objectsDir: t.TempDir()})
+	sn, err := newSnapshotter(context.Background(), Config{Root: t.TempDir()}, &fakeEngine{objectsDir: t.TempDir()}, "")
 	if err != nil {
 		t.Fatalf("newSnapshotter() error = %v", err)
 	}
@@ -371,7 +371,7 @@ func TestRemove(t *testing.T) {
 	root := t.TempDir()
 	engine := fakeEngineForImages()
 	engine.objectsDir = t.TempDir()
-	sn, err := newSnapshotter(ctx, Config{Root: root}, engine)
+	sn, err := newSnapshotter(ctx, Config{Root: root}, engine, "")
 	if err != nil {
 		t.Fatalf("newSnapshotter() error = %v", err)
 	}
@@ -416,7 +416,7 @@ func TestPersistence(t *testing.T) {
 	engine := fakeEngineForImages()
 	engine.objectsDir = t.TempDir()
 
-	sn, err := newSnapshotter(ctx, Config{Root: root}, engine)
+	sn, err := newSnapshotter(ctx, Config{Root: root}, engine, "")
 	if err != nil {
 		t.Fatalf("newSnapshotter() error = %v", err)
 	}
@@ -432,7 +432,7 @@ func TestPersistence(t *testing.T) {
 		t.Fatalf("Close() error = %v", err)
 	}
 
-	reopened, err := newSnapshotter(ctx, Config{Root: root}, engine)
+	reopened, err := newSnapshotter(ctx, Config{Root: root}, engine, "")
 	if err != nil {
 		t.Fatalf("newSnapshotter() reopen error = %v", err)
 	}
@@ -460,7 +460,7 @@ func TestPrepareIntermediateSnapshotAnswersAlreadyExists(t *testing.T) {
 	root := t.TempDir()
 	engine := fakeEngineForImages()
 	engine.objectsDir = t.TempDir()
-	sn, err := newSnapshotter(ctx, Config{Root: root}, engine)
+	sn, err := newSnapshotter(ctx, Config{Root: root}, engine, "")
 	if err != nil {
 		t.Fatalf("newSnapshotter() error = %v", err)
 	}
@@ -522,7 +522,7 @@ func TestPrepareIntermediateSnapshotAnswersAlreadyExists(t *testing.T) {
 func TestPrepareIntermediateSnapshotDeclinesUnheldImage(t *testing.T) {
 	ctx := context.Background()
 	root := t.TempDir()
-	sn, err := newSnapshotter(ctx, Config{Root: root}, fakeEngineForImages())
+	sn, err := newSnapshotter(ctx, Config{Root: root}, fakeEngineForImages(), "")
 	if err != nil {
 		t.Fatalf("newSnapshotter() error = %v", err)
 	}
@@ -2288,7 +2288,7 @@ func TestCloseIsIdempotent(t *testing.T) {
 	sn, err := newSnapshotter(context.Background(), Config{
 		Root:              t.TempDir(),
 		ContainerdAddress: filepath.Join(t.TempDir(), "containerd.sock"),
-	}, fakeEngineForImages())
+	}, fakeEngineForImages(), "")
 	if err != nil {
 		t.Fatalf("newSnapshotter() error = %v", err)
 	}
@@ -2570,6 +2570,91 @@ func TestViewOverImageHasNoUpper(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("view %s error = %v, want not exist", name, err)
 		}
+	}
+}
+
+// TestCreateSnapshotLabelsUpper covers the SELinux label of the upper
+// directory: an active snapshot gets the configured label, a view has no
+// upper to label, a filesystem without labels is left alone, and a refused
+// label fails the snapshot without leaving a record or directory behind.
+func TestCreateSnapshotLabelsUpper(t *testing.T) {
+	const label = "system_u:object_r:container_file_t:s0"
+	tests := []struct {
+		name      string
+		label     string
+		view      bool
+		setErr    error
+		wantCalls int
+		wantErr   error
+	}{
+		{name: "no label"},
+		{name: "active", label: label, wantCalls: 1},
+		{name: "view", label: label, view: true},
+		{
+			name:      "filesystem without labels",
+			label:     label,
+			setErr:    &os.PathError{Op: "lsetxattr", Path: "upper", Err: unix.EOPNOTSUPP},
+			wantCalls: 1,
+		},
+		{
+			name:      "label refused",
+			label:     label,
+			setErr:    &os.PathError{Op: "lsetxattr", Path: "upper", Err: unix.EINVAL},
+			wantCalls: 1,
+			wantErr:   unix.EINVAL,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			sn, engine, leaf := newBackedSnapshotter(t, notMounted)
+			var calls []mountCall
+			recordMounts(engine, &calls)
+			sn.upperLabel = tt.label
+			var labeled []string
+			sn.setFileLabel = func(path, got string) error {
+				if got != tt.label {
+					t.Errorf("setFileLabel(%s) label = %q, want %q", path, got, tt.label)
+				}
+				labeled = append(labeled, path)
+				return tt.setErr
+			}
+
+			var err error
+			if tt.view {
+				_, err = sn.View(ctx, "container", leaf)
+			} else {
+				_, err = sn.Prepare(ctx, "container", leaf)
+			}
+			if len(labeled) != tt.wantCalls {
+				t.Fatalf("setFileLabel calls = %q, want %d", labeled, tt.wantCalls)
+			}
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) || !strings.Contains(err.Error(), tt.label) {
+					t.Fatalf("Prepare() error = %v, want %v naming the label", err, tt.wantErr)
+				}
+				if _, err := sn.Stat(ctx, "container"); !errdefs.IsNotFound(err) {
+					t.Fatalf("Stat(container) error = %v, want not found", err)
+				}
+				if _, err := os.Stat(filepath.Dir(labeled[0])); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("snapshot directory stat error = %v, want not exist", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("create snapshot error = %v", err)
+			}
+			if tt.wantCalls == 0 {
+				return
+			}
+			id, _, err := sn.snapshotInfo(ctx, "container")
+			if err != nil {
+				t.Fatalf("snapshotInfo(container) error = %v", err)
+			}
+			if want := filepath.Join(sn.getSnapshotDir(id), "upper"); labeled[0] != want {
+				t.Fatalf("setFileLabel path = %s, want %s", labeled[0], want)
+			}
+		})
 	}
 }
 
@@ -3372,7 +3457,7 @@ func newStagingSnapshotter(t *testing.T, engine *fakeEngine) *snapshotter {
 
 func newConfiguredSnapshotter(t *testing.T, cfg Config, engine *fakeEngine, mounted func(string) (bool, error)) *snapshotter {
 	t.Helper()
-	sn, err := newSnapshotter(context.Background(), cfg, engine)
+	sn, err := newSnapshotter(context.Background(), cfg, engine, "")
 	if err != nil {
 		t.Fatalf("newSnapshotter() error = %v", err)
 	}
@@ -3874,7 +3959,7 @@ func TestCloseStopsPendingRetry(t *testing.T) {
 	t.Cleanup(func() { gcRetryInterval = interval })
 	engine := fakeEngineForImages()
 	engine.gcErr = fmt.Errorf("busy: %w", ocicfs.ErrStoreBusy)
-	sn, err := newSnapshotter(context.Background(), Config{Root: t.TempDir(), AdmitAny: true}, engine)
+	sn, err := newSnapshotter(context.Background(), Config{Root: t.TempDir(), AdmitAny: true}, engine, "")
 	if err != nil {
 		t.Fatalf("newSnapshotter() error = %v", err)
 	}
